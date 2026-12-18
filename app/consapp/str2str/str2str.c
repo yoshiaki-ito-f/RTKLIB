@@ -39,12 +39,13 @@
 #define MAXSTR      5                  /* max number of streams */
 #define TRACEFILE   "str2str_%Y%m%d%h%M.trace" /* Debug trace file */
 #define LOGFILE     "str2str_%Y%m%d%h%M.log"   /* Daemon log file */
+#define CORR_DEFAULT_INTERVAL 30               /* default correction/sp3 file check interval */
 
 /* global variables ----------------------------------------------------------*/
 static strsvr_t strsvr;                /* stream server */
 static obscorr_t obscorr;              /* observation data correction */
 static volatile int intrflg=0;         /* interrupt flag */
-
+static obscorr_t obscorr;              /* observation data correction */
 /* help text -----------------------------------------------------------------*/
 static const char *help[]={
 "",
@@ -98,6 +99,9 @@ static const char *help[]={
 " -log file         input log file or output return log file"
 " -sta sta          station id",
 " -opt opt          receiver dependent options",
+" -corr file        correction file (binary) [no]",
+" -corrint sec      correction/sp3 file reload check interval (s) [30]",
+" -sp3 file         precise ephemeris file (sp3) for azimuth/elevation [no]",
 " -s  msec          timeout time (ms) [10000]",
 " -r  msec          reconnect interval (ms) [10000]",
 " -n  msec          nmea request cycle (m) [0]",
@@ -294,10 +298,10 @@ int main(int argc, char **argv)
     char *paths[MAXSTR];
     char *cmdfile[MAXSTR]={"","","","",""},*cmds[MAXSTR],*cmds_periodic[MAXSTR];
     char *local="",*proxy="",*opt="",buff[256],*p;
+    char *corrfile = "", *sp3file = "";
+    int corrint = CORR_DEFAULT_INTERVAL;
     char strmsg[MAXSTRMSG]="",*antinfo="",*rcvinfo="";
     char *ant[]={"","",""},*rcv[]={"","",""},*logfile="";
-    char *corrfile="",*navfile="";
-    int corrint=30;
     int i,j,n=0,dispint=5000,trlevel=0,opts[]={10000,10000,2000,32768,10,0,30,0};
     int types[MAXSTR]={STR_FILE,STR_FILE},stat[MAXSTR]={0},log_stat[MAXSTR]={0};
     int byte[MAXSTR]={0},bps[MAXSTR]={0},fmts[MAXSTR]={0},sta=0;
@@ -306,6 +310,7 @@ int main(int argc, char **argv)
     const char *msgs[MAXSTR];      // Messages per output stream.
     const char *log = "";          // Log for the next input or output stream.
     const char *logs[MAXSTR];
+    int obscorr_enabled = 0;
     
     for (i=0;i<MAXSTR;i++) {
         paths[i]=s1[i];
@@ -353,6 +358,9 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i],"-opt")&&i+1<argc) opt=argv[++i];
         else if (!strcmp(argv[i],"-sta")&&i+1<argc) sta=atoi(argv[++i]);
+        else if (!strcmp(argv[i],"-corr")&&i+1<argc) corrfile=argv[++i];
+        else if (!strcmp(argv[i],"-sp3")&&i+1<argc) sp3file=argv[++i];
+        else if (!strcmp(argv[i],"-corrint")&&i+1<argc) corrint=atoi(argv[++i]);
         else if (!strcmp(argv[i],"-d"  )&&i+1<argc) dispint=atoi(argv[++i]);
         else if (!strcmp(argv[i],"-s"  )&&i+1<argc) opts[0]=atoi(argv[++i]);
         else if (!strcmp(argv[i],"-r"  )&&i+1<argc) opts[1]=atoi(argv[++i]);
@@ -368,9 +376,6 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i],"-l"  )&&i+1<argc) local=argv[++i];
         else if (!strcmp(argv[i],"-x"  )&&i+1<argc) proxy=argv[++i];
         else if (!strcmp(argv[i],"-b"  )&&i+1<argc) opts[7]=atoi(argv[++i]);
-        else if (!strcmp(argv[i],"-corr"   )&&i+1<argc) corrfile=argv[++i];
-        else if (!strcmp(argv[i],"-corrint")&&i+1<argc) corrint=atoi(argv[++i]);
-        else if (!strcmp(argv[i],"-navf"   )&&i+1<argc) navfile=argv[++i];
         else if (!strcmp(argv[i],"-fl" )&&i+1<argc) logfile=argv[++i];
         else if (!strcmp(argv[i],"-t"  )&&i+1<argc) trlevel=atoi(argv[++i]);
         else if (!strcmp(argv[i], "--daemon")) daemon=1;
@@ -423,6 +428,41 @@ int main(int argc, char **argv)
     signal(SIGPIPE,SIG_IGN);
     
     strsvrinit(&strsvr,n+1);
+
+    if (fmts[0] == STRFMT_RTCM3){
+        if (!execute_init_rtcm(&obscorr, utc2gpst(timeget()))){
+            fprintf(stderr,"RTCM3 decoder initialization error\n");
+            for (i = 0; i < n; i++ ) strconvfree(conv[i]);
+            return EXIT_FAILURE;
+        }
+        strsvrsetobscorr(&strsvr, &obscorr);
+        set_receiver_position(&obscorr, stapos);
+        if (corrfile && *corrfile) {
+            if (!load_mhm(corrfile, &obscorr.mhm)) {
+                fprintf(stderr,
+                    "MHM correction table load error: %s\n, observation data will be streamed without any correction\n", corrfile);
+            }
+            execute_free_rtcm(&obscorr);
+            for (i = 0; i < n; i++){
+                strconvfree(conv[i]);
+            }
+            return EXIT_FAILURE;
+        }
+        obscorr.mhm_loaded = 1;
+        if (get_file_mtime(corrfile, &obscorr.corr_mtime)) {
+            obscorr.corr_stat_valid = 1;
+        }
+        if (sp3file && *sp3file) {
+            if (!load_sp3file(&obscorr, sp3file)){
+                fprintf(stderr,"precise ephemeris not available (%s), use broadcast ephemeris\n", sp3file);
+            } else if (get_file_mtime(sp3file, &obscorr.sp3_mtime)) {
+                obscorr.corr_stat_valid = 1;
+            }
+        }
+        obscorr.reload_interval = corrint;
+        obscorr.last_check = tickget();
+        obscorr_enabled = 1;
+    }
     
     if (trlevel>0) {
         traceopen(*logfile?logfile:TRACEFILE);
@@ -432,16 +472,7 @@ int main(int argc, char **argv)
     
     strsetdir(local);
     strsetproxy(proxy);
-
-    /* initialize observation data correction */
-    if (*corrfile) {
-        if (!obscorr_init(&obscorr,corrfile,navfile,corrint)) {
-            fprintf(stderr,"correction file read error %s (pass-through)\n",
-                    corrfile);
-        }
-        strsvrsetcorr(&obscorr);
-    }
-
+    
     for (i=0;i<MAXSTR;i++) {
         if (*cmdfile[i]) readcmd(cmdfile[i],cmds[i], sizeof(cmd_strs[0]),0);
         if (*cmdfile[i]) readcmd(cmdfile[i],cmds_periodic[i], sizeof(cmd_periodic_strs[0]), 2);
@@ -459,6 +490,10 @@ int main(int argc, char **argv)
         
         /* show stream server status */
         for (i=0,p=buff;i<MAXSTR;i++) p+=sprintf(p,"%c",ss[stat[i]+1]);
+        
+        if (obscorr_enabled) {
+            reload_files(&obscorr, corrfile, sp3file);
+        }
 
         char tstr[40];
         time2str(utc2gpst(timeget()),tstr,0);
@@ -472,13 +507,15 @@ int main(int argc, char **argv)
     }
     /* stop stream server */
     strsvrstop(&strsvr,(const char **)cmds);
+
+    if (obscorr_enabled) {
+        strsvrsetobscorr(&strsvr, NULL);
+        execute_free_rtcm(&obscorr);
+        trace(3, "obscorr freed\n");
+    }
     
     for (i=0;i<n;i++) {
         strconvfree(conv[i]);
-    }
-    if (*corrfile) {
-        strsvrsetcorr(NULL);
-        obscorr_free(&obscorr);
     }
     if (trlevel>0) {
         traceclose();
