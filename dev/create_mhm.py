@@ -1,3 +1,11 @@
+"""
+Create MHM correction files (CSV and OCB1 binary) for each rover.
+
+Required [mhm] keys in the configuration TOML:
+    el_grid_size, az_grid_size, el_grid_extend, stacking_days,
+    sat_system (satellite system string used in file name patterns)
+Optional: az_grid_extend, congruent_flag
+"""
 import argparse
 import csv
 import datetime as dt
@@ -12,13 +20,15 @@ import tomllib
 
 LOGGER = logging.getLogger(__name__)
 
-def exec_cmd(cmd, command_runner=None) -> None:
+def exec_cmd(cmd, command_runner=None):
     """
-    Run one shell command and raise an error if it fails.
+    Run one external command (argument list, no shell) and raise an error if it fails.
     """
-    LOGGER.info("Executing command: %s", cmd)
-    runner = command_runner or subprocess.run
-    return runner(cmd, shell=True, check=True)
+    cmd = [str(c) for c in cmd]
+    LOGGER.info("Executing command: %s", " ".join(cmd))
+    if command_runner is not None:
+        return command_runner(cmd)
+    return subprocess.run(cmd, check=True)
     
 def configure_logging(level=logging.INFO) -> None:
     """
@@ -38,7 +48,7 @@ def load_configuration(toml_path: str | Path) -> tuple[dict, Path]:
     with path.open("rb") as f:
         return tomllib.load(f), path.parent
 
-def load_baseline_definitiions(csv_path: str | Path) -> list[dict[str, str]]:
+def load_baseline_definitions(csv_path: str | Path) -> list[dict[str, str]]:
     """
     Read rover/base definitions as rows of strings.
     """
@@ -207,6 +217,7 @@ class MHMWorkflow:
             work_dir=self.config["processing"]["work_dir"],
             rover=rover,
             base_list=bases,
+            sat_system=mhm_config["sat_system"],
             casename=f"{rover}_el{mhm_config['el_grid_size']}_az{mhm_config['az_grid_size']}_ex{mhm_config['el_grid_extend']}_d{mhm_config['stacking_days']}",
             el_grid_size=mhm_config['el_grid_size'],
             az_grid_size=mhm_config['az_grid_size'],
@@ -215,7 +226,7 @@ class MHMWorkflow:
         )
         start_text = stack_start.strftime("%Y-%m-%d %H:%M:%S")
         end_text = stack_end.strftime("%Y-%m-%d %H:%M:%S")
-        manager.set_duration(start_text, end_text, stack_start, end_text)
+        manager.set_duration(start_text, end_text, start_text, end_text)
         return manager
 
     def _join_processes(self, processes):
@@ -296,10 +307,10 @@ class MHMWorkflow:
             "-outputPath",
             mhm_path,
             "-statPath",
-            '"{}"'.format(stat_pattern)
+            stat_pattern  # expanded by the MHM tool itself (no shell)
         ]
-        self.logger.info("Running MHM command for rover %s: %s", rover,  ' '.join(mhm_command))
-        self.command_runner(mhm_command)
+        self.logger.info("Running MHM command for rover %s", rover)
+        exec_cmd(mhm_command, self.command_runner)
 
         if not self.file_exists(mhm_path):
             raise FileNotFoundError(f"MHM file was not generated: {mhm_path}")
@@ -307,13 +318,16 @@ class MHMWorkflow:
         bin_path = str(Path(mhm_path).with_suffix(".bin"))
         converter = Path(__file__).with_name("mhm_csv2bin.py")
         bin_command = [
-            "python3.12",
+            sys.executable,
             converter,
             mhm_path,
             bin_path
         ]
         self.logger.info("Converting MHM CSV to binary: %s", mhm_path)
-        self.command_runner(bin_command)
+        exec_cmd(bin_command, self.command_runner)
+
+        if not self.file_exists(bin_path):
+            raise FileNotFoundError(f"MHM binary file was not generated: {bin_path}")
         return {
             "csv": mhm_path,
             "bin": bin_path,
@@ -321,13 +335,12 @@ class MHMWorkflow:
         }
     
     def run(self, baseline_rows, target_date_str=None):
-        try:
+        if target_date_str:
+            # an invalid format raises ValueError instead of silently using today
             target_dt = dt.datetime.strptime(target_date_str, "%Y-%m-%d")
-        except ValueError:
-            target_dt = None
-        if target_dt is None:
+        else:
             target_dt = self.clock()
-        stack_start, stack_end = calculate_stack_range(target_dt, self.config["mhm"]["stacking_days"])
+        stack_start, stack_end = calculate_stack_period(target_dt, self.config["mhm"]["stacking_days"])
         self.logger.info("Stacking from %s to %s", stack_start, stack_end)
 
         rover_names = dict.fromkeys([row["rover"] for row in baseline_rows])
@@ -357,7 +370,7 @@ def main(argv=None):
     configure_logging(args.log_level)
     try:
         config, config_dir = load_configuration(args.config_toml)
-        baseline_path = resolve_path(config_dir, config["positioning"]["baseline_file"])
+        baseline_path = resolve_input_path(config_dir, config["positioning"]["baseline_file"])
         baseline_rows = load_baseline_definitions(baseline_path)
         workflow = MHMWorkflow(config, config_dir)
         workflow.run(baseline_rows, args.target_date)
