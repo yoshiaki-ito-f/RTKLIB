@@ -35,17 +35,6 @@
 #define _POSIX_C_SOURCE 200112L
 #include "rtklib.h"
 
-static obscorr_t *svr_obscorr=NULL; /* observation correction (NULL:disabled) */
-
-/* set observation data correction ---------------------------------------------
-* set observation correction control applied to converted observation data
-* args   : obscorr_t *oc    I   observation correction control (NULL:disable)
-* return : none
-*-----------------------------------------------------------------------------*/
-extern void strsvrsetcorr(obscorr_t *oc)
-{
-    svr_obscorr=oc;
-}
 /* test observation data message ---------------------------------------------*/
 static int is_obsmsg(int msg)
 {
@@ -433,7 +422,7 @@ static void write_sta_cycle(stream_t *str, strconv_t *conv)
     }
 }
 /* convert stearm ------------------------------------------------------------*/
-static void strconv(stream_t *str, strconv_t *conv, uint8_t *buff, int n)
+static void strconv(stream_t *str, strconv_t *conv, uint8_t *buff, int n, obscorr_t* ctx)
 {
     int i,ret;
     
@@ -457,10 +446,14 @@ static void strconv(stream_t *str, strconv_t *conv, uint8_t *buff, int n)
         /* write obs and nav data messages to stream */
         switch (ret) {
             case 1:
-                /* apply observation data corrections */
-                if (svr_obscorr) obscorr_apply(svr_obscorr,conv);
-                write_obs(conv->out.time,str,conv);
-                break;
+            if (ctx){
+                /* execute MHM correction to RTCM3 */
+                execute_mhm_correction(ctx, &conv->rtcm);
+                /* copy corrected observations to RTCM output */
+                copy_corrected_obs(&conv->out, ctx);
+            }
+            
+            write_obs(conv->out.time,str,conv); break;
             case 2: write_nav(conv->out.time,str,conv); break;
         }
     }
@@ -524,7 +517,7 @@ static void *strsvrthread(void *arg)
             /* write data to output streams */
             for (i=1;i<svr->nstr;i++) {
                 if (svr->conv[i-1]) {
-                    strconv(svr->stream+i,svr->conv[i-1],svr->buff,n);
+                    strconv(svr->stream+i,svr->conv[i-1],svr->buff,n, svr->obscorr);
                 }
                 else {
                     strwrite(svr->stream+i,svr->buff,n);
@@ -556,9 +549,6 @@ static void *strsvrthread(void *arg)
         for (i=0;i<svr->nstr;i++) {
             periodic_cmd(cyc*svr->cycle,svr->cmds_periodic[i],svr->stream+i);
         }
-        /* test update of observation correction files and reload them */
-        if (svr_obscorr) obscorr_reload(svr_obscorr);
-
         /* write nmea messages to input stream */
         if (svr->nmeacycle>0&&(int)(tick-tick_nmea)>=svr->nmeacycle) {
             sol_nmea.stat=SOLQ_SINGLE;
@@ -824,4 +814,3 @@ extern int strsvrpeek(strsvr_t *svr, uint8_t *buff, int nmax)
     rtklib_unlock(&svr->lock);
     return n;
 }
-

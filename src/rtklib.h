@@ -99,6 +99,8 @@ extern "C" {
 #define HION        350000.0            /* ionosphere height (m) */
 
 #define MAXFREQ     6                   /* max NFREQ */
+#define MHM_MAX_GRID  256               /* Maximum number of correction grids */
+#define MHM_NBAND 3               /* Number of frequency bands (1:L1, 2:L2, 3:L5) */
 
 #define FREQL1      1.57542E9           /* L1/E1  frequency (Hz) */
 #define FREQL2      1.22760E9           /* L2     frequency (Hz) */
@@ -1021,6 +1023,68 @@ typedef struct {        /* RINEX control struct type */
     char   opt[256];    /* rinex dependent options */
 } rnxctr_t;
 
+typedef struct {
+    unsigned char sys;  /* Satellite-based characters ('G', 'R', 'E', 'J', 'C')*/
+    unsigned char prn;  /* Satellite PRN Number */
+    unsigned char band; /* Frequency band 1:L1, 2:L2, 3:L5 */
+    float el_lo, el_hi; /* Lower and upper limits of elevation for grid cells */
+    float az_lo, az_hi;   /* Lower and upper limits of azimuth for grid cells */
+    float ph, pr;       /* Carrier-phase correction value [cycle], code pseudorange correction value [m] */
+    int32_t count;       /* Number of observations for grid cell */
+} mhm_record_bin_t;
+
+typedef struct {
+    unsigned char sys;  /* Satellite-based characters ('G', 'R', 'E', 'J', 'C')*/
+    unsigned char prn;  /* Satellite PRN Number */
+    unsigned char band; /* Frequency band 1:L1, 2:L2, 3:L5 */
+    int nel;           /* Number of elevation grid cells */
+    int naz;           /* Number of azimuth grid cells */
+    double* el_bounds; /* nel+1 */
+    double* az_bounds; /* naz+1 */
+    int uniform_el;    /* Flag indicating if elevation grid is uniform */
+    int uniform_az;    /* Flag indicating if azimuth grid is uniform */
+    double el0;        /* Starting elevation of the grid */
+    double az0;        /* Starting azimuth of the grid */
+    double del;        /* Elevation grid spacing */
+    double daz;        /* Azimuth grid spacing */
+    int* cells;        /* Grid cell indices */
+} corrgrid_t;
+
+typedef struct {
+    mhm_record_bin_t* record; /* MHM correction table file (binary) record section */
+    uint32_t nrec;       /* Number of records in the MHM correction table */
+    corrgrid_t grid[MHM_MAX_GRID];   /* Correction grid */
+    int ngrid;           /* Number of correction grids */
+} corrtab_t;
+
+typedef struct {
+    rtcm_t rtcm; /* RTCM3 decoder and decoed data*/
+    int initialized;    /* Flag indicating if the obscorr structure is initialized */
+    double rr[3];       /* Receiver position by -p/-px (ecef, m, all 0: unset)*/
+    int pos_warned;     /* Receiver postion warning shown flag */
+    corrtab_t mhm;      /* MHM correction table */
+    int mhm_loaded;     /* Flag indicating if the MHM correction table is loaded */
+    unsigned char satpos_cache_valid[MAXSAT]; /* Cached satellite position*/
+    gtime_t satpos_cache_time[MAXSAT]; /* Cached  time */
+    int satpos_cache_ephopt[MAXSAT]; /* Cached satellite ephemeris option */
+    double satpos_cache_rs[MAXSAT][6]; /* Cached rs */
+    double satpos_cache_dts[MAXSAT][2]; /* Cached dts */
+    double satpos_cache_var[MAXSAT]; /* Cached var */
+    int satpos_cache_svh[MAXSAT]; /* Cached svh */
+    int sp3_loaded;     /* Flag indicating if the SP3 file is loaded */
+    unsigned char corr_cache_valid[MAXSAT]; /* Cached MHM correction flag */
+    gtime_t corr_cache_time[MAXSAT]; /* Cached MHM correction time */
+    unsigned char corr_cache_found[MAXSAT]; /* Cached MHM cell found flag */
+    double corr_cache_ph[MAXSAT][MHM_NBAND]; /* Cached MHM correction phase (cycle)*/
+    double corr_cache_pr[MAXSAT][MHM_NBAND]; /* Cached MHM correction pseudorange (m) */
+    time_t corr_mtime; /* last modified time of the correction file */
+    int corr_stat_valid; /* Flag indicating if the correction file timestamp is valid */
+    time_t sp3_mtime; /* last modified time of the SP3 file */
+    int sp3_stat_valid; /* Flag indicating if the SP3 file timestamp is valid */
+    uint32_t last_check;   /* Last check time for updates */
+    int reload_interval; /*correction/sp3 file reload interval (specified by -corrint)*/
+} obscorr_t;
+
 typedef struct {        /* download URL type */
     char type[32];      /* data type */
     char path[1024];    /* URL path */
@@ -1308,38 +1372,6 @@ typedef struct {        /* stream converter type */
     rtcm_t out;         /* rtcm output data buffer */
 } strconv_t;
 
-typedef struct {        /* observation correction grid (one satellite/band) */
-    float *el_lo,*el_hi; /* elevation cell bounds (deg) [nel] (sorted) */
-    float *az_lo,*az_hi; /* azimuth cell bounds (deg) [naz] (sorted) */
-    int nel,naz;        /* number of elevation/azimuth cells */
-    int uniform;        /* uniform grid flag (1:direct index lookup) */
-    float el0,del;      /* elevation origin/interval (deg) (uniform) */
-    float az0,daz;      /* azimuth origin/interval (deg) (uniform) */
-    float *ph;          /* carrier-phase corrections (cycle) [nel*naz] (NAN:none) */
-    float *pr;          /* pseudorange corrections (m) [nel*naz] */
-    int32_t *cnt;       /* number of data in cells [nel*naz] */
-} corrgrid_t;
-
-#define OBSCORR_NBAND 2 /* number of correction frequency bands (L1,L2) */
-
-typedef struct {        /* observation correction table */
-    corrgrid_t *grid[MAXSAT][OBSCORR_NBAND]; /* correction grids (NULL:none) */
-    gtime_t loadtime;   /* load time */
-} corrtab_t;
-
-typedef struct {        /* observation correction control type */
-    char file[1024];    /* correction file path */
-    char navfile[1024]; /* rinex navigation file path ("":no file) */
-    int reload_int;     /* reload check interval (s) */
-    time_t mtime;       /* correction file mtime at last load */
-    time_t navmtime;    /* navigation file mtime at last load */
-    uint32_t tick_reload; /* last reload check tick */
-    corrtab_t *tab;     /* correction table (NULL:not loaded) */
-    nav_t navf;         /* navigation data from rinex navigation file */
-    int stat;           /* load status (0:none,1:loaded,-1:error) */
-    uint32_t tick_warn[4]; /* warning rate-limit window start ticks */
-    uint32_t nwarn[4];  /* warning counts in current windows */
-} obscorr_t;
 
 typedef struct {        /* stream server type */
     int state;          /* server state (0:stop,1:running) */
@@ -1357,6 +1389,7 @@ typedef struct {        /* stream server type */
     stream_t stream[16]; /* input/output streams */
     stream_t strlog[16]; /* return log streams */
     strconv_t *conv[16]; /* stream converter */
+    obscorr_t *obscorr;  /* observation correction context */
     rtklib_thread_t thread; /* server thread */
     rtklib_lock_t lock; /* lock flag */
 } strsvr_t;
@@ -1554,6 +1587,19 @@ EXPORT int  readblq(const char *file, const char *sta, double odisp[2][11][3]);
 EXPORT int  readerp(const char *file, erp_t *erp);
 EXPORT int  geterp (const erp_t *erp, gtime_t time, double *val);
 
+EXPORT int execute_init_rtcm(obscorr_t* ctx, gtime_t approx_time);
+EXPORT void execute_free_rtcm(obscorr_t* ctx);
+EXPORT void set_receiver_position(obscorr_t* ctx, const double *rr);
+EXPORT int load_sp3file(obscorr_t* ctx, const char* file);
+EXPORT int load_mhm(const char* file, corrtab_t* table);
+EXPORT void free_mhm(corrtab_t* table);
+EXPORT void execute_mhm_correction(obscorr_t* ctx, rtcm_t* rtcm_data);
+EXPORT void copy_corrected_obs(rtcm_t* out, const obscorr_t* oc);
+EXPORT int get_file_mtime(const char* file, time_t* mtime);
+EXPORT void reload_files(obscorr_t* obscorr, const char* corrfile, const char* sp3file);
+EXPORT void strsvrsetobscorr(strsvr_t* svr, obscorr_t* ctx);
+
+
 /* debug trace functions -----------------------------------------------------*/
 #ifdef TRACE
 #define trace(level, ...) do { if (level <= gettracelevel()) trace_impl(level, __VA_ARGS__); } while (0)
@@ -1582,6 +1628,7 @@ EXPORT void tracehnav_impl(int level, const nav_t *nav);
 EXPORT void tracepeph_impl(int level, const nav_t *nav);
 EXPORT void tracepclk_impl(int level, const nav_t *nav);
 EXPORT void traceb_impl   (int level, const uint8_t *p, int n);
+
 
 #else
 
