@@ -1064,20 +1064,20 @@ typedef struct {
   int pos_warned;  /* Receiver postion warning shown flag */
   corrtab_t mhm;   /* MHM correction table */
   int mhm_loaded;  /* Flag indicating if the MHM correction table is loaded */
-  unsigned char satpos_cache_valid[MAXSAT]; /* Cached satellite position*/
-  gtime_t satpos_cache_time[MAXSAT];        /* Cached  time */
-  int satpos_cache_ephopt[MAXSAT];          /* Cached satellite ephemeris option */
-  double satpos_cache_rs[MAXSAT][6];        /* Cached rs */
-  double satpos_cache_dts[MAXSAT][2];       /* Cached dts */
-  double satpos_cache_var[MAXSAT];          /* Cached var */
-  int satpos_cache_svh[MAXSAT];             /* Cached svh */
-  int sp3_loaded;                           /* Flag indicating if the SP3 file is loaded */
-  unsigned char corr_cache_valid[MAXSAT];   /* Cached MHM correction flag */
-  gtime_t corr_cache_time[MAXSAT];          /* Cached MHM correction time */
-  unsigned char corr_cache_found[MAXSAT];   /* Cached MHM cell found flag */
-  double corr_cache_ph[MAXSAT][MHM_NBAND];  /* Cached MHM correction phase (cycle)*/
-  double corr_cache_pr[MAXSAT][MHM_NBAND];  /* Cached MHM correction pseudorange (m) */
-  time_t corr_mtime;                        /* last modified time of the correction file */
+  unsigned char satpos_cache_valid[MAXSAT];          /* Cached satellite position*/
+  gtime_t satpos_cache_time[MAXSAT];                 /* Cached  time */
+  int satpos_cache_ephopt[MAXSAT];                   /* Cached satellite ephemeris option */
+  double satpos_cache_rs[MAXSAT][6];                 /* Cached rs */
+  double satpos_cache_dts[MAXSAT][2];                /* Cached dts */
+  double satpos_cache_var[MAXSAT];                   /* Cached var */
+  int satpos_cache_svh[MAXSAT];                      /* Cached svh */
+  int sp3_loaded;                                    /* Flag indicating if the SP3 file is loaded */
+  unsigned char corr_cache_valid[MAXSAT];            /* Cached MHM correction flag */
+  gtime_t corr_cache_time[MAXSAT];                   /* Cached MHM correction time */
+  unsigned char corr_cache_found[MAXSAT][MHM_NBAND]; /* Cached MHM cell found flag */
+  double corr_cache_ph[MAXSAT][MHM_NBAND];           /* Cached MHM correction phase (cycle)*/
+  double corr_cache_pr[MAXSAT][MHM_NBAND];           /* Cached MHM correction pseudorange (m) */
+  time_t corr_mtime;                                 /* last modified time of the correction file */
   int corr_stat_valid; /* Flag indicating if the correction file timestamp is valid */
   time_t sp3_mtime;    /* last modified time of the SP3 file */
   int sp3_stat_valid;  /* Flag indicating if the SP3 file timestamp is valid */

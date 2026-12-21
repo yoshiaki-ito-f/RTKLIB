@@ -960,7 +960,7 @@ void reload_files(obscorr_t* obscorr, const char* corrfile, const char* sp3file)
   if (sp3file && *sp3file) {
     if (get_file_mtime(sp3file, &mtime)) {
       if (!obscorr->sp3_stat_valid || obscorr->sp3_mtime != mtime) {
-        if (load_sp3file(&obscorr, sp3file)) {
+        if (load_sp3file(obscorr, sp3file)) {
           obscorr->sp3_mtime = mtime;
           obscorr->sp3_stat_valid = 1;
           trace(4, "sp3 file reloaded: %s\n", sp3file);
