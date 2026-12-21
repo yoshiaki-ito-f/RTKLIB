@@ -1,0 +1,5 @@
+rover,rover_file_pattern,base,base_file_pattern,distance
+TSK2,rinex/obs/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,2110,rinex/obs/YYYYDDD0.26d.gz,1
+TSK2,rinex/obs/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,0627,rinex/obs/YYYYDDD0.26d.gz,1
+TSK2,rinex/obs/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,0584,rinex/obs/YYYYDDD0.26d.gz,1
+TSK2,rinex/obs/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,ISHI,rinex/obs/ISHI200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,1
