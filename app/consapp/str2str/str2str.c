@@ -441,12 +441,12 @@ int main(int argc, char **argv)
             if (!load_mhm(corrfile, &obscorr.mhm)) {
                 fprintf(stderr,
                     "MHM correction table load error: %s\n, observation data will be streamed without any correction\n", corrfile);
+                execute_free_rtcm(&obscorr);
+                for (i = 0; i < n; i++){
+                    strconvfree(conv[i]);
+                }
+                return EXIT_FAILURE;
             }
-            execute_free_rtcm(&obscorr);
-            for (i = 0; i < n; i++){
-                strconvfree(conv[i]);
-            }
-            return EXIT_FAILURE;
         }
         obscorr.mhm_loaded = 1;
         if (get_file_mtime(corrfile, &obscorr.corr_mtime)) {
