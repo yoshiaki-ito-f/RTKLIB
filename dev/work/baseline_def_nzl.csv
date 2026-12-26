@@ -1,0 +1,5 @@
+rover,rover_file_pattern,base,base_file_pattern,distance
+AVLN,/home/itoys/work/data/mod-rtcm3/nzl/data/AVLN00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,PAEK,/home/itoys/work/data/mod-rtcm3/nzl/data/PAEK00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,1
+AVLN,/home/itoys/work/data/mod-rtcm3/nzl/data/AVLN00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,BTHL,/home/itoys/work/data/mod-rtcm3/nzl/data/BTHL00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,1
+AVLN,/home/itoys/work/data/mod-rtcm3/nzl/data/AVLN00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,WGTN,/home/itoys/work/data/mod-rtcm3/nzl/data/WGTN00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,1
+AVLN,/home/itoys/work/data/mod-rtcm3/nzl/data/AVLN00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,TRWH,/home/itoys/work/data/mod-rtcm3/nzl/data/TRWH00NZL_S_YYYYDDD0000_01D_30S_MO.crx.gz,1

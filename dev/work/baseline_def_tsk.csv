@@ -1,0 +1,5 @@
+rover,rover_file_pattern,base,base_file_pattern,distance
+TSK2,/home/itoys/work/data/mod-rtcm3/tsk/data/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,ISHI,/home/itoys/work/data/mod-rtcm3/tsk/data/ISHI00JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,1
+TSK2,/home/itoys/work/data/mod-rtcm3/tsk/data/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,2110,/home/itoys/work/data/mod-rtcm3/tsk/data/211000JPN_S_YYYYDDD0000_01D_30S_MO.rnx,1
+TSK2,/home/itoys/work/data/mod-rtcm3/tsk/data/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,0627,/home/itoys/work/data/mod-rtcm3/tsk/data/062700JPN_S_YYYYDDD0000_01D_30S_MO.rnx,1
+TSK2,/home/itoys/work/data/mod-rtcm3/tsk/data/TSK200JPN_S_YYYYDDD0000_01D_30S_MO.crx.gz,0584,/home/itoys/work/data/mod-rtcm3/tsk/data/058400JPN_S_YYYYDDD0000_01D_30S_MO.rnx,1
