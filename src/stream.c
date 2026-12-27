@@ -241,9 +241,10 @@ typedef struct {            /* udp type */
 
 typedef struct {            /* ftp download control type */
     int state;              /* state (0:close,1:download,2:complete,3:error) */
-    int proto;              /* protocol (0:ftp,1:http) */
+    int proto;              /* protocol (0:ftp,1:http,2:https) */
     int error;              /* error code (0:no error,1-10:wget error, */
-                            /*            11:no temp dir,12:uncompact error) */
+                            /*            11:no temp dir,12:uncompact error, */
+                            /*            13:rename error) */
     char addr[1024];        /* download address */
     char file[1024];        /* download file path */
     char user[256];         /* user for ftp */
@@ -275,6 +276,7 @@ static int tirate   =1000;  /* averaging time for data rate (ms) */
 static int buffsize =32768; /* receive/send buffer size (bytes) */
 static char localdir[1024]=""; /* local directory for ftp/http */
 static char proxyaddr[256]=""; /* http/ntrip/ftp proxy address */
+static char *ftpproto[]={"ftp","http","https"}; /* protocols for ftp/http */
 static uint32_t tick_master=0; /* time tick master for replay */
 static int fswapmargin=30;  /* file swap margin (s) */
 
@@ -2379,9 +2381,9 @@ static void *ftpthread(void *arg)
     ftp_t *ftp=(ftp_t *)arg;
     FILE *fp;
     gtime_t time;
-    char remote[1024],local[1024],tmpfile[1024],errfile[1024],*p;
-    char cmd[5120],env[1024]="",opt[1024],*proxyopt="",*proto;
-    int ret;
+    char remote[1024],local[1024],tmpfile[1024],errfile[1024],final[1024],*p,*name;
+    char cmd[5120],env[1100]="",opt[1024],*proxyopt="",*proto,prefix[64];
+    int ret,pid;
     
     tracet(3,"ftpthread:\n");
     
@@ -2395,8 +2397,8 @@ static void *ftpthread(void *arg)
     time=timeadd(utc2gpst(timeget()),ftp->topts[0]);
     reppath(ftp->file,remote,time,"","");
     
-    if ((p=strrchr(remote,'/'))) p++; else p=remote;
-    sprintf(local,"%.768s%c%.254s",localdir,RTKLIB_FILEPATHSEP,p);
+    if ((name=strrchr(remote,'/'))) name++; else name=remote;
+    sprintf(local,"%.700s%c%.254s",localdir,RTKLIB_FILEPATHSEP,name);
     sprintf(errfile,"%.1019s.err",local);
     
     /* if local file exist, skip download */
@@ -2413,10 +2415,20 @@ static void *ftpthread(void *arg)
         ftp->state=2;
         return 0;
     }
+    /* download and uncompress to temporary file, which is renamed after completed,
+       because the local directory can be shared with other processes */
+#ifdef WIN32
+    pid=(int)GetCurrentProcessId();
+#else
+    pid=(int)getpid();
+#endif
+    sprintf(prefix,".%d_%x_",pid,(unsigned int)((size_t)ftp&0xFFFFFFFF));
+    sprintf(local,"%.700s%c%s%.254s",localdir,RTKLIB_FILEPATHSEP,prefix,name);
+
     /* proxy settings for wget (ref [2]) */
+    proto=ftpproto[ftp->proto];
     if (*proxyaddr) {
-        proto=ftp->proto?"http":"ftp";
-        sprintf(env,"set %.4s_proxy=http://%.998s & ",proto,proxyaddr);
+        sprintf(env,"set %.5s_proxy=http://%.998s & ",proto,proxyaddr);
         proxyopt="--proxy=on ";
     }
     /* download command (ref [2]) */
@@ -2430,8 +2442,8 @@ static void *ftpthread(void *arg)
     else { /* http */
         sprintf(opt,"%.32s -t 1 -T %d -O \"%.768s\"",proxyopt,FTP_TIMEOUT,
                 local);
-        sprintf(cmd,"%s%s %s \"http://%s/%s\" 2> \"%.768s\"\n",env,FTP_CMD,
-                opt,ftp->addr,remote,errfile);
+        sprintf(cmd,"%s%s %s \"%s://%s/%s\" 2> \"%.768s\"\n",env,FTP_CMD,
+                opt,proto,ftp->addr,remote,errfile);
     }
     /* execute download command */
     if ((ret=execcmd(cmd))) {
@@ -2448,18 +2460,33 @@ static void *ftpthread(void *arg)
         (!strcmp(p,".z")||!strcmp(p,".gz")||!strcmp(p,".zip")||
          !strcmp(p,".Z")||!strcmp(p,".GZ")||!strcmp(p,".ZIP"))) {
         
-        if (rtk_uncompress(local,tmpfile)) {
+        if (rtk_uncompress(local,tmpfile)==1) {
             remove(local);
             strcpy(local,tmpfile);
         }
         else {
             tracet(2,"file uncompact error: %s\n",local);
+            remove(local);
             ftp->error=12;
             ftp->state=3;
             return 0;
         }
     }
-    strcpy(ftp->local,local);
+    /* rename temporary file to local file */
+    p=strrchr(local,RTKLIB_FILEPATHSEP)+1;
+    sprintf(final,"%.*s%.254s",(int)(p-local),local,p+strlen(prefix));
+    if (rename(local,final)) {
+        remove(local);
+        /* use the file completed by another process if exists */
+        if (!(fp=fopen(final,"rb"))) {
+            tracet(2,"file rename error: %s\n",final);
+            ftp->error=13;
+            ftp->state=3;
+            return 0;
+        }
+        fclose(fp);
+    }
+    strcpy(ftp->local,final);
     ftp->state=2; /* ftp completed */
     
     tracet(3,"ftpthread: complete cmd=%s\n",cmd);
@@ -2482,6 +2509,11 @@ static ftp_t *openftp(const char *path, int type, char *msg)
     ftp->thread=0;
     ftp->local[0]='\0';
     
+    /* protocol prefix in path (default: http://) */
+    if (type==1) {
+        if      (!strncmp(path,"https://",8)) {ftp->proto=2; path+=8;}
+        else if (!strncmp(path,"http://" ,7)) path+=7;
+    }
     /* decode ftp path */
     decodeftppath(path,ftp->addr,ftp->file,ftp->user,ftp->passwd,ftp->topts);
     
@@ -2512,7 +2544,7 @@ static int readftp(ftp_t *ftp, uint8_t *buff, int n, char *msg)
     }
     if (ftp->state<=0) { /* ftp/http not executed? */
         ftp->state=1;
-        sprintf(msg,"%s://%s",ftp->proto?"http":"ftp",ftp->addr);
+        sprintf(msg,"%s://%s",ftpproto[ftp->proto],ftp->addr);
     
 #ifdef WIN32
         if (!(ftp->thread=CreateThread(NULL,0,ftpthread,ftp,0,NULL))) {
@@ -2528,7 +2560,7 @@ static int readftp(ftp_t *ftp, uint8_t *buff, int n, char *msg)
     if (ftp->state<=1) return 0; /* ftp/http on going? */
     
     if (ftp->state==3) { /* ftp error */
-        sprintf(msg,"%s error (%d)",ftp->proto?"http":"ftp",ftp->error);
+        sprintf(msg,"%s error (%d)",ftpproto[ftp->proto],ftp->error);
         
         /* set next retry time */
         ftp->tnext=nextdltime(ftp->topts,0);
@@ -2793,7 +2825,7 @@ extern void strinit(stream_t *stream)
 *                    toff  = download time offset (s)
 *                    tret  = download retry interval (s) (0:no retry)
 *
-*   STR_HTTP     addr/path[::T=poff[,tint[,toff,tret]]]]
+*   STR_HTTP     [http://|https://]addr/path[::T=poff[,tint[,toff,tret]]]]
 *                    addr  = HTTP server address
 *                    path  = HTTP server file path
 *                    poff  = time offset for path extension (s)

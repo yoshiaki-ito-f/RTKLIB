@@ -16,6 +16,7 @@
 #define RECORD_FORMAT 0x1234                          /* Record format identifier */
 #define MHM_HEADER_SIZE 28                            /* MHM correction table file header size */
 #define MHM_RECORD_SIZE 32                            /* MHM correction table record size */
+#define MHM_BOUND_TOL 1E-7                            /* Grid boundary tolerance (deg) */
 
 /* Prototype Declaration */
 int calc_satpos(obscorr_t* ctx, gtime_t teph, int ephopt, double* rs, double* dts, double* var,
@@ -33,11 +34,17 @@ static int find_mhm_boundary_index(const double* bounds, int nbound, double valu
 int trace_mhm_correction(obscorr_t* ctx, const double* azel, int nobs);
 int apply_mhm_correction(obscorr_t* ctx, const double* azel, int nobs);
 
-/* Initialize the RTCM3 decoder */
+/*
+ * Initialize the correction context
+ *
+ *   ctx->rtcm does not decode messages by itself. execute_mhm_correction() makes it refer to the
+ *   buffers of the stream converter (strconv_t), which allocates and frees them. The context owns
+ *   only the precise ephemeris/clock (nav.peph, nav.pclk) read by load_sp3file(), so
+ *   init_rtcm()/free_rtcm() must not be called for ctx->rtcm.
+ */
 int execute_init_rtcm(obscorr_t* ctx, gtime_t approx_time) {
   if (!ctx) return 0;
   memset(ctx, 0, sizeof(*ctx));
-  if (!init_rtcm(&ctx->rtcm)) return 0;
   /* Approximate GPST is required to resolve the time of incoming RTCM messages */
   ctx->rtcm.time = approx_time;
   ctx->initialized = 1;
@@ -49,17 +56,13 @@ void strsvrsetobscorr(strsvr_t* svr, obscorr_t* ctx) {
   if (svr) svr->obscorr = ctx;
 }
 
-/* Free the decoder and its allocated memory */
+/* Free the memory owned by the correction context: MHM table and precise ephemeris/clock.
+ * The other buffers in ctx->rtcm belong to the stream converter and are freed by strconvfree() */
 void execute_free_rtcm(obscorr_t* ctx) {
   if (!ctx) return;
   free_mhm(&ctx->mhm);
   free(ctx->rtcm.nav.peph);
-  ctx->rtcm.nav.peph = NULL;
-  ctx->rtcm.nav.ne = ctx->rtcm.nav.nemax = 0;
   free(ctx->rtcm.nav.pclk);
-  ctx->rtcm.nav.pclk = NULL;
-  ctx->rtcm.nav.nc = ctx->rtcm.nav.ncmax = 0;
-  if (ctx->initialized) free_rtcm(&ctx->rtcm);
   memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -404,6 +407,8 @@ static int build_mhm_index(corrtab_t* table) {
 
   /*
    * Enter the records into the cells
+   * The azimuth boundaries differ between elevation rows, so the merged boundaries can split
+   * one record into several cells: enter the record into every cell it covers
    * The same cell will be overwritten by a later record
    */
   for (i = 0; i < (int)table->nrec; i++) {
@@ -412,10 +417,14 @@ static int build_mhm_index(corrtab_t* table) {
     if (!grid || !grid->cells) continue;
     el_index = find_mhm_boundary_index(grid->el_bounds, grid->nel + 1, r->el_lo);
     az_index = find_mhm_boundary_index(grid->az_bounds, grid->naz + 1, r->az_lo);
-    if (el_index < 0 || el_index >= grid->nel || az_index < 0 || az_index >= grid->naz) {
-      continue;
+    if (el_index < 0 || az_index < 0) continue;
+
+    for (; el_index < grid->nel && grid->el_bounds[el_index] < r->el_hi - MHM_BOUND_TOL;
+         el_index++) {
+      for (j = az_index; j < grid->naz && grid->az_bounds[j] < r->az_hi - MHM_BOUND_TOL; j++) {
+        grid->cells[el_index * grid->naz + j] = i;
+      }
     }
-    grid->cells[el_index * grid->naz + az_index] = i;
   }
   return 1;
 }
@@ -546,7 +555,7 @@ static int unique_bounds(double* a, int n) {
 
   if (!a || n <= 0) return 0;
   for (i = 0; i < n; i++) {
-    if (m == 0 || fabs(a[i] - a[m - 1]) > 1E-7) {
+    if (m == 0 || fabs(a[i] - a[m - 1]) > MHM_BOUND_TOL) {
       a[m++] = a[i];
     }
   }
@@ -652,15 +661,14 @@ static int find_mhm_boundary_index(const double* bounds, int nbound, double valu
  *
  *   grid: Pointer to the correction grid
  *   el  : Elevation angle
- *   az  : Azimuth angle
- *   Return: Index of the cell, or -1 if out of range
+ *   az  : Azimuth angle (not normalized: the grid may extend beyond 360 degrees)
+ *   Return: Index of the record, or -1 if out of range or no record covers the position
  */
 static int find_cell_index(const corrgrid_t* grid, double el, double az) {
   int index_el;
   int index_az;
 
   if (!grid || !grid->cells) return -1;
-  az = norm_az(az);
 
   if (grid->uniform_el) {
     if (el < grid->el_bounds[0] || el > grid->el_bounds[grid->nel]) return -1;
@@ -713,7 +721,12 @@ int find_cell(const corrtab_t* table, unsigned char sys, unsigned char prn, unsi
   }
   if (!grid) return 0;
 
+  az_deg = norm_az(az_deg);
   record_index = find_cell_index(grid, el_deg, az_deg);
+  if (record_index < 0) {
+    /* a cell crossing north is stored with az_hi (or both limits) above 360 degrees */
+    record_index = find_cell_index(grid, el_deg, az_deg + 360.0);
+  }
   if (record_index < 0 || record_index >= (int)table->nrec) return 0;
 
   r = &table->record[record_index];
@@ -814,6 +827,50 @@ int trace_mhm_correction(obscorr_t* ctx, const double* azel, int nobs) {
 }
 
 /*
+ * Get the MHM band index of a signal stored in an extended slot
+ *   The phase corrections are in cycles of the carrier of the band, so a signal of the same band
+ *   on another carrier (GLONASS G1a/G2a) must not be corrected.
+ *
+ *   sat : Satellite number
+ *   code: Observation code (CODE_???)
+ *   Return: Band index (0:L1, 1:L2, 2:L5), or -1 if the signal is not covered by the MHM
+ */
+static int ext_signal_band(int sat, uint8_t code) {
+  const char* sig = code2obs(code);
+  int band, sys = satsys(sat, NULL);
+
+  if (code == CODE_NONE) return -1;
+  if (sys == SYS_GLO && (sig[0] == '4' || sig[0] == '6')) return -1;
+  band = code2idx(sys, code);
+  return band < MHM_NBAND ? band : -1;
+}
+
+/*
+ * Subtract the MHM corrections from the observation in a slot (missing values are left as 0)
+ *
+ *   obs : Observation to correct
+ *   slot: Index of L[] and P[]
+ *   band: MHM band index
+ *   ph  : Phase correction (cycle)
+ *   pr  : Pseudorange correction (m)
+ */
+static void correct_slot(obsd_t* obs, int slot, int band, double ph, double pr) {
+  char satid[8], tstr[40];
+  double l_before = obs->L[slot], p_before = obs->P[slot];
+
+  if (obs->L[slot] != 0.0) obs->L[slot] -= ph;
+  if (obs->P[slot] != 0.0) obs->P[slot] -= pr;
+
+  satno2id(obs->sat, satid);
+  trace(3,
+        "mhm applied: time=%s sat=%s band=%d sig=%s "
+        "L=%.6f -> %.6f P=%.6f -> %.6f "
+        "ph=%.6f pr=%.6f\n",
+        time2str(obs->time, tstr, 3), satid, band + 1, code2obs(obs->code[slot]), l_before,
+        obs->L[slot], p_before, obs->P[slot], ph, pr);
+}
+
+/*
  * Apply MHM corrections to the given observations
  *
  *   ctx : Pointer to the obscorr context
@@ -822,11 +879,9 @@ int trace_mhm_correction(obscorr_t* ctx, const double* azel, int nobs) {
  *   Return: 1 if successful, 0 otherwise
  */
 int apply_mhm_correction(obscorr_t* ctx, const double* azel, int nobs) {
-  int i, band;
-  char satid[8], tstr[40];
+  int i, j, band;
   unsigned char found[MHM_NBAND];
   double ph[MHM_NBAND], pr[MHM_NBAND];
-  double l_before, p_before;
   obsd_t* obs;
 
   if (!ctx || !azel || !ctx->mhm_loaded) return 0;
@@ -838,46 +893,53 @@ int apply_mhm_correction(obscorr_t* ctx, const double* azel, int nobs) {
     if (azel[i * 2] == 0.0 && azel[i * 2 + 1] == 0.0) continue;
     if (!get_mhm_correction(ctx, obs, &azel[i * 2], found, ph, pr)) continue;
 
-    satno2id(obs->sat, satid);
+    /* Map bands 1, 2, and 3 to L[0], P[0]/L[1], P[1]/L[2], P[2], respectively */
     for (band = 0; band < MHM_NBAND; band++) {
-      if (!found[band]) continue;
-
-      /* Map bands 1, 2, and 3 to L[0], P[0]/L[1], P[1]/L[2], P[2], respectively */
-      l_before = obs->L[band];
-      p_before = obs->P[band];
-      if (obs->L[band] != 0.0) obs->L[band] -= ph[band];
-      if (obs->P[band] != 0.0) obs->P[band] -= pr[band];
-      trace(3,
-            "mhm applied: time=%s sat=%s band=%d "
-            "L=%.6f -> %.6f P=%.6f -> %.6f "
-            "ph=%.6f pr=%.6f\n",
-            time2str(obs->time, tstr, 3), satid, band + 1, l_before, obs->L[band], p_before,
-            obs->P[band], ph[band], pr[band]);
+      if (found[band]) correct_slot(obs, band, band, ph[band], pr[band]);
+    }
+    /* The other signals of the same bands (e.g. L2X if L2W is in L[1]) are in the extended slots */
+    for (j = NFREQ; j < NFREQ + NEXOBS; j++) {
+      band = ext_signal_band(obs->sat, obs->code[j]);
+      if (band >= 0 && found[band]) correct_slot(obs, j, band, ph[band], pr[band]);
     }
   }
   return 1;
 }
 
-/* Execute MHM correction */
+/*
+ * Execute MHM correction
+ *
+ *   ctx      : Pointer to the obscorr context
+ *   rtcm_data: RTCM data of the stream converter. The observations are corrected in place
+ */
 void execute_mhm_correction(obscorr_t* ctx, rtcm_t* rtcm_data) {
   double rs[MAXOBS * 6], dts[MAXOBS * 2], var[MAXOBS], azel[MAXOBS * 2];
   int svh[MAXOBS];
   int nobs;
   int nvalid = 0;
+  nav_t* nav = &ctx->rtcm.nav;
+  peph_t* peph = nav->peph;
+  pclk_t* pclk = nav->pclk;
+  int ne = nav->ne, nemax = nav->nemax, nc = nav->nc, ncmax = nav->ncmax;
 
+  /* Refer to the buffers of the converter, but keep the precise ephemeris/clock of the context
+   * (those of the converter are not initialized) */
   ctx->rtcm = *rtcm_data;
+  nav->peph = peph;
+  nav->ne = ne;
+  nav->nemax = nemax;
+  nav->pclk = pclk;
+  nav->nc = nc;
+  nav->ncmax = ncmax;
   nobs = ctx->rtcm.obs.n < MAXOBS ? ctx->rtcm.obs.n : MAXOBS;
 
   nvalid = calc_satpos(ctx, ctx->rtcm.time, ctx->sp3_loaded ? EPHOPT_PREC : EPHOPT_BRDC, rs, dts,
                        var, svh);
-  if (nvalid > 0) {
-    calc_satazel(ctx, rs, nobs, azel);
-    if (ctx->mhm_loaded) {
-      trace_mhm_correction(ctx, azel, nobs);
-      apply_mhm_correction(ctx, azel, nobs);
-    }
+  /* azel is not set if the receiver position is unavailable: do not correct */
+  if (nvalid > 0 && calc_satazel(ctx, rs, nobs, azel) > 0 && ctx->mhm_loaded) {
+    trace_mhm_correction(ctx, azel, nobs);
+    apply_mhm_correction(ctx, azel, nobs);
   }
-  *rtcm_data = ctx->rtcm;
 }
 
 /* copy the corrected observation data to the streamed observation data */

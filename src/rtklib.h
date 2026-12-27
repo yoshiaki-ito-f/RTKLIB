@@ -98,7 +98,7 @@ extern "C" {
 #define HION 350000.0 /* ionosphere height (m) */
 
 #define MAXFREQ 6        /* max NFREQ */
-#define MHM_MAX_GRID 256 /* Maximum number of correction grids */
+#define MHM_MAX_GRID 512 /* Maximum number of correction grids */
 #define MHM_NBAND 3      /* Number of frequency bands (1:L1, 2:L2, 3:L5) */
 
 #define FREQL1 1.57542E9      /* L1/E1  frequency (Hz) */
@@ -1433,6 +1433,10 @@ typedef struct {                    /* RTK server type */
   char cmd_reset[MAXRCVCMD];        /* reset command */
   double bl_reset;                  /* baseline length to reset (km) */
   pcvs_t pcvsr;                     // Receiver antenna parameters.
+  char wpath[3][MAXSTRPATH];        /* watched precise eph/clock files ("": not watched) */
+  time_t wmtime[3];                 /* modification times of watched files (0: not read) */
+  long wsize[3];                    /* sizes of watched files (bytes) */
+  uint32_t wtick[3];                /* ticks of last check of watched files */
   rtklib_lock_t lock;               /* lock flag */
 } rtksvr_t;
 

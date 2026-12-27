@@ -43,9 +43,13 @@
 *                            use API sat2freq() to get carrier frequency
 *                            use integer types in stdint.h
 *-----------------------------------------------------------------------------*/
+#include <sys/types.h>
+#include <sys/stat.h>
 #include "rtklib.h"
 
 #define MIN_INT_RESET   30000   /* mininum interval of reset command (ms) */
+#define WATCH_INTERVAL  30000   /* interval to check local precise eph/clock file (ms) */
+#define MIN_PEPH        11      /* min number of epochs to interpolate precise eph */
 
 /* write solution header to output stream ------------------------------------*/
 static void writesolhead(stream_t *stream, const solopt_t *solopt, const prcopt_t *prcopt)
@@ -455,75 +459,160 @@ static int decoderaw(rtksvr_t *svr, int index)
     
     return fobs;
 }
-/* decode download file ------------------------------------------------------*/
-static void decodefile(rtksvr_t *svr, int index)
+/* test new precise ephemeris ------------------------------------------------*/
+// The caller is expected to hold the rtksvr lock.
+static int test_peph(const nav_t *cur, const nav_t *nav, const char *file)
 {
-    tracet(4,"decodefile: index=%d\n",index);
+    gtime_t now=utc2gpst(timeget()),ts,te,cs,ce;
+    char s1[40],s2[40];
+
+    if (nav->ne<MIN_PEPH) {
+        tracet(1,"sp3 file rejected, too few epochs: %s ne=%d\n",file,nav->ne);
+        return 0;
+    }
+    ts=nav->peph[0].time;
+    te=nav->peph[nav->ne-1].time;
+
+    /* keep current ephemeris if still valid and longer than new one */
+    if (cur->ne>=MIN_PEPH) {
+        cs=cur->peph[0].time;
+        ce=cur->peph[cur->ne-1].time;
+        if (timediff(now,cs)>=0.0&&timediff(ce,now)>=0.0&&timediff(te,ce)<0.0) {
+            tracet(1,"sp3 file rejected, older than current: %s end=%s current=%s\n",
+                   file,time2str(te,s1,0),time2str(ce,s2,0));
+            return 0;
+        }
+    }
+    tracet(2,"sp3 file loaded: %s ne=%d %s - %s\n",file,nav->ne,
+           time2str(ts,s1,0),time2str(te,s2,0));
+
+    if (timediff(now,ts)<0.0||timediff(te,now)<0.0) {
+        tracet(1,"sp3 file does not cover current time: %s now=%s\n",file,
+               time2str(now,s1,0));
+    }
+    return 1;
+}
+/* load precise ephemeris/clock file -----------------------------------------*/
+static int loadprecfile(rtksvr_t *svr, int index, const char *file)
+{
+    int stat=0;
+
+    tracet(3,"loadprecfile: index=%d file=%s\n",index,file);
 
     nav_t *nav = (nav_t *)calloc(1, sizeof(nav_t));
     if (nav == NULL) {
-      trace(1, "decodefile: nav alloc failed\n");
-      return;
+      trace(1, "loadprecfile: nav alloc failed\n");
+      return 0;
     }
-
-    rtksvrlock(svr);
-    
-    /* check file path completed */
-    int nb = svr->nb[index];
-    if (nb<=2||
-        svr->buff[index][nb-2]!='\r'||svr->buff[index][nb-1]!='\n') {
-        rtksvrunlock(svr);
-        free(nav);
-        return;
-    }
-    char file[1024];
-    strncpy(file,(char *)svr->buff[index],nb-2); file[nb-2]='\0';
-    svr->nb[index]=0;
-    
-    rtksvrunlock(svr);
-    
     if (svr->format[index]==STRFMT_SP3) { /* precise ephemeris */
-        
+
         /* read sp3 precise ephemeris */
         readsp3(file,nav,0);
-        if (nav->ne<=0) {
-            tracet(1,"sp3 file read error: %s\n",file);
-            free(nav);
-            return;
-        }
-        /* update precise ephemeris */
+
         rtksvrlock(svr);
-        
-        if (svr->nav.peph) free(svr->nav.peph);
-        svr->nav.ne = nav->ne;
-        svr->nav.nemax = nav->nemax;
-        svr->nav.peph=nav->peph;
-        svr->ftime[index]=utc2gpst(timeget());
-        strcpy(svr->files[index],file);
-        
+
+        /* update precise ephemeris */
+        if (test_peph(&svr->nav,nav,file)) {
+            free(svr->nav.peph);
+            svr->nav.ne = nav->ne;
+            svr->nav.nemax = nav->nemax;
+            svr->nav.peph=nav->peph;
+            nav->peph=NULL;
+            stat=1;
+        }
         rtksvrunlock(svr);
     }
     else if (svr->format[index]==STRFMT_RNXCLK) { /* precise clock */
-        
+
         /* read rinex clock */
         if (readrnxc(file,nav)<=0) {
             tracet(1,"rinex clock file read error: %s\n",file);
-            free(nav);
-            return;
         }
-        /* update precise clock */
+        else {
+            /* update precise clock */
+            rtksvrlock(svr);
+            free(svr->nav.pclk);
+            svr->nav.nc = nav->nc;
+            svr->nav.ncmax = nav->ncmax;
+            svr->nav.pclk=nav->pclk;
+            nav->pclk=NULL;
+            stat=1;
+            rtksvrunlock(svr);
+        }
+    }
+    if (stat) {
         rtksvrlock(svr);
-        
-        if (svr->nav.pclk) free(svr->nav.pclk);
-        svr->nav.nc = nav->nc;
-        svr->nav.ncmax = nav->ncmax;
-        svr->nav.pclk=nav->pclk;
         svr->ftime[index]=utc2gpst(timeget());
-        strcpy(svr->files[index],file);
-        
+        sprintf(svr->files[index],"%.*s",MAXSTRPATH-1,file);
         rtksvrunlock(svr);
     }
+    free(nav->peph);
+    free(nav->pclk);
     free(nav);
+    return stat;
+}
+/* decode download file ------------------------------------------------------*/
+static void decodefile(rtksvr_t *svr, int index)
+{
+    char file[MAXSTRPATH];
+    int nb;
+
+    tracet(4,"decodefile: index=%d\n",index);
+
+    rtksvrlock(svr);
+
+    nb=svr->nb[index];
+    if (nb-2>=(int)sizeof(file)) { /* not a file path */
+        tracet(1,"decodefile: too long file path index=%d nb=%d\n",index,nb);
+        svr->nb[index]=0;
+        rtksvrunlock(svr);
+        return;
+    }
+    /* check file path completed */
+    if (nb<=2||
+        svr->buff[index][nb-2]!='\r'||svr->buff[index][nb-1]!='\n') {
+        rtksvrunlock(svr);
+        return;
+    }
+    memcpy(file,svr->buff[index],nb-2); file[nb-2]='\0';
+    svr->nb[index]=0;
+
+    rtksvrunlock(svr);
+
+    loadprecfile(svr,index,file);
+}
+/* watch local precise ephemeris/clock file ------------------------------------
+* read the file at the first check and whenever it is updated. the file should be
+* replaced by rename to avoid reading an incomplete one.
+*-----------------------------------------------------------------------------*/
+static void watchfile(rtksvr_t *svr, int index)
+{
+    struct stat st;
+    uint32_t tick=tickget();
+    int state;
+    const char *msg;
+
+    if ((int)(tick-svr->wtick[index])<WATCH_INTERVAL) return;
+    svr->wtick[index]=tick;
+
+    if (stat(svr->wpath[index],&st)) {
+        /* keep using the loaded data */
+        tracet(2,"no precise ephemeris/clock file: %s\n",svr->wpath[index]);
+        state=-1; msg="no file";
+    }
+    else if (svr->wmtime[index]==st.st_mtime&&svr->wsize[index]==(long)st.st_size) {
+        return;
+    }
+    else {
+        svr->wmtime[index]=st.st_mtime;
+        svr->wsize[index]=(long)st.st_size;
+        if (loadprecfile(svr,index,svr->wpath[index])) {state=1; msg="";}
+        else {state=-1; msg="file rejected";}
+    }
+    rtksvrlock(svr);
+    svr->stream[index].state=state;
+    strcpy(svr->stream[index].msg,msg);
+    rtksvrunlock(svr);
 }
 /* carrier-phase bias (fcb) correction ---------------------------------------*/
 static void corr_phase_bias(obsd_t *obs, int n, const nav_t *nav)
@@ -689,8 +778,9 @@ static void *rtksvrthread(void *arg)
         int fobs[3]={0};
         for (i=0;i<3;i++) {
             if (svr->format[i]==STRFMT_SP3||svr->format[i]==STRFMT_RNXCLK) {
-                /* decode download file */
-                decodefile(svr,i);
+                /* read local file or decode download file */
+                if (*svr->wpath[i]) watchfile(svr,i);
+                else decodefile(svr,i);
             }
             else {
                 /* decode receiver raw/rtcm data */
@@ -807,6 +897,12 @@ extern int rtksvrinit(rtksvr_t *svr)
     for (i=0;i<3;i++) for (j=0;j<10;j++) svr->nmsg[i][j]=0;
     for (i=0;i<3;i++) svr->ftime[i]=time0;
     for (i=0;i<3;i++) svr->files[i][0]='\0';
+    for (i=0;i<3;i++) {
+        svr->wpath[i][0]='\0';
+        svr->wmtime[i]=0;
+        svr->wsize[i]=0;
+        svr->wtick[i]=0;
+    }
     svr->moni=NULL;
     svr->tick=0;
     svr->thread=0;
@@ -879,6 +975,8 @@ extern void rtksvrfree(rtksvr_t *svr)
     free(svr->nav.eph );
     free(svr->nav.geph);
     free(svr->nav.seph);
+    free(svr->nav.peph); svr->nav.peph=NULL; svr->nav.ne=svr->nav.nemax=0;
+    free(svr->nav.pclk); svr->nav.pclk=NULL; svr->nav.nc=svr->nav.ncmax=0;
     for (i=0;i<3;i++) for (j=0;j<MAXOBSBUF;j++) {
         free(svr->obs[i][j].data);
     }
@@ -911,6 +1009,9 @@ extern void rtksvrunlock(rtksvr_t *svr) {rtklib_unlock(&svr->lock);}
 *                              format[0]=input stream rover
 *                              format[1]=input stream base station
 *                              format[2]=input stream correction
+*                              (for STRFMT_SP3/STRFMT_RNXCLK with STR_FILE, the
+*                               path is a fixed file path which is read again
+*                               whenever the file is updated)
 *          int     navsel   I  navigation message select
 *                              (0:rover,1:base,2:ephem,3:all)
 *          char    **cmds   I  input stream start commands
@@ -944,7 +1045,7 @@ extern int rtksvrstart(rtksvr_t *svr, int cycle, int buffsize, int *strs,
                        solopt_t *solopt, stream_t *moni, char *errmsg)
 {
     gtime_t time;
-    int i,j,rw;
+    int i,j,rw,type;
     
     tracet(3,"rtksvrstart: cycle=%d buffsize=%d navsel=%d nmeacycle=%d nmeareq=%d\n",
            cycle,buffsize,navsel,nmeacycle,nmeareq);
@@ -1026,7 +1127,19 @@ extern int rtksvrstart(rtksvr_t *svr, int cycle, int buffsize, int *strs,
     for (i=0;i<8;i++) {
         rw=i<3?STR_MODE_R:STR_MODE_W;
         if (strs[i]!=STR_FILE) rw|=STR_MODE_W;
-        if (!stropen(svr->stream+i,strs[i],rw,paths[i])) {
+        type=strs[i];
+        if (i<3) {
+            /* local precise ephemeris/clock is watched and not read as stream */
+            svr->wpath[i][0]='\0';
+            if (type==STR_FILE&&(formats[i]==STRFMT_SP3||formats[i]==STRFMT_RNXCLK)) {
+                sprintf(svr->wpath[i],"%.*s",MAXSTRPATH-1,paths[i]);
+                svr->wmtime[i]=0;
+                svr->wsize[i]=0;
+                svr->wtick[i]=tickget()-WATCH_INTERVAL;
+                type=STR_NONE;
+            }
+        }
+        if (!stropen(svr->stream+i,type,rw,paths[i])) {
             sprintf(errmsg,"str%d open error path=%s",i+1,paths[i]);
             for (i--;i>=0;i--) strclose(svr->stream+i);
             return 0;

@@ -1464,6 +1464,7 @@ static int ddres(rtk_t *rtk, const obsd_t *obs, double dt, const double *x,
                         minvar=refvar;
                     }
                 }
+            }
             /* seed the RNG from (epoch,m,f) so the random reference satellite
                is a pure function of the epoch: ddres() runs several times per
                epoch (float update, then fixed-solution validation) and all of

@@ -176,7 +176,7 @@ static const char *pathopts[]={         /* path options help */
     "ntripcli : user:passwd@addr:port/mntpnt",
     "ntripcas : user:passwd@:[port]/mpoint[:srctbl]",
     "ftp      : user:passwd@addr/path[::T=poff,tint,off,rint]",
-    "http     : addr/path[::T=poff,tint,off,rint]",
+    "http     : [http://|https://]addr/path[::T=poff,tint,off,rint]",
     ""
 };
 /* receiver options table ----------------------------------------------------*/
@@ -1029,10 +1029,13 @@ static void prstream(vt_t *vt)
         "http","ntripcas","udpsvr","udpcli","membuf"
     };
     const char *fmt[]={"rtcm2","rtcm3","oem4","","ubx","swift","hemis","skytreq",
-                       "javad","nvs","binex","rt17","sbf","","unicore","sp3",""};
+                       "javad","nvs","binex","rt17","sbf","","unicore","rinex",
+                       "sp3","clk","sbas","nmea"};
     const char *sol[]={"llh","xyz","enu","nmea","stat","-"};
     stream_t stream[9];
-    int i,format[9]={0};
+    gtime_t ts={0},te={0};
+    char file[MAXSTRPATH]="",s1[40],s2[40];
+    int i,format[9]={0},sp3=0,ne;
     
     trace(4,"prstream:\n");
     
@@ -1042,6 +1045,15 @@ static void prstream(vt_t *vt)
     for (i=3;i<5;i++) format[i]=svr.solopt[i-3].posf;
     stream[8]=moni;
     format[8]=SOLF_LLH;
+    for (i=0;i<3;i++) {
+        if (format[i]!=STRFMT_SP3) continue;
+        sp3=1;
+        if (*svr.files[i]) strcpy(file,svr.files[i]);
+    }
+    if ((ne=svr.nav.ne)>0) {
+        ts=svr.nav.peph[0].time;
+        te=svr.nav.peph[ne-1].time;
+    }
     rtksvrunlock(&svr);
     
     vt_printf(vt,"\n%s%-12s %-8s %-5s %s %10s %7s %10s %7s %-24s %s%s\n",ESC_BOLD,
@@ -1053,6 +1065,15 @@ static void prstream(vt_t *vt)
             stream[i].state<0?"E":(stream[i].state?"C":"-"),
             stream[i].inb,stream[i].inr,stream[i].outb,stream[i].outr,
             stream[i].path,stream[i].msg);
+    }
+    /* precise ephemeris in use */
+    if (sp3&&ne>0) {
+        vt_printf(vt,"precise eph : %s epochs=%d %s - %s remain=%.1fh\n",file,ne,
+                  time2str(ts,s1,0),time2str(te,s2,0),
+                  timediff(te,utc2gpst(timeget()))/3600.0);
+    }
+    else if (sp3) {
+        vt_printf(vt,"precise eph : not loaded\n");
     }
 }
 /* print ssr correction ------------------------------------------------------*/
